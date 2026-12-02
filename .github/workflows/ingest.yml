@@ -2,10 +2,11 @@ name: ingest
 
 on:
   schedule:
-    # Three tries an hour, away from the busy top of the hour. GitHub does not guarantee scheduled runs:
-    # with one run an hour it fired only twice in about ten hours on the first day. The job is safe to
-    # repeat (articles are matched by id, unchanged sections are skipped), so more tries just make a
-    # missed one less likely to matter.
+    # Two tries an hour, away from the busy top of the hour, as a backup. GitHub does not guarantee scheduled
+    # runs: with one run an hour it fired only twice in about ten hours on the first day. The main trigger is
+    # the database (pg_cron calls the workflow-dispatch API every 30 minutes, see supabase/migrations). The job
+    # is safe to repeat (articles are matched by id, unchanged sections are skipped), so extra tries only make
+    # a missed one less likely to matter.
     - cron: "11,41 * * * *"
   workflow_dispatch:
 
