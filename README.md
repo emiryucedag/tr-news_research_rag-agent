@@ -2,14 +2,15 @@
 
 **Live site: https://emiryucedag.github.io/tr-news_research_rag-agent/**
 
-A news digest and question-answering system for Turkish readers. Every hour it collects stories from 42
-Turkish and English feeds, reads the articles, and publishes short, source-linked summaries in eight
-sections. Readers can ask questions about a story or about the news in general and get answers that name
-their sources. The live site is https://emiryucedag.github.io/tr-news_research_rag-agent/.
+A news digest and question-answering system for Turkish readers. About every 30 minutes it collects
+stories from 38 Turkish and English feeds, reads the articles, and publishes short, source-linked
+summaries in eight sections. Readers can ask questions about a story or about the news in general and
+get answers that name their sources.
 
-It runs entirely on free tiers (GitHub Actions, Supabase, the Gemini API free tier, GitHub Pages), and
-that limit shaped the design: roughly 500 generation requests and 1,000 embeddings per day have to cover
-about 2,000 new articles a day plus every reader's questions.
+It runs entirely on free tiers (GitHub Actions, Supabase, the Gemini API free tier, Tavily's free tier
+for web search, GitHub Pages), and that limit shaped the design: roughly 500 generation requests per
+model and 1,000 embeddings per day have to cover about 2,000 new articles a day plus every reader's
+questions.
 
 ## What makes it work
 
@@ -25,14 +26,17 @@ about 2,000 new articles a day plus every reader's questions.
   keyword path exists because the free embedding quota left about two thirds of recent articles without a
   vector, so vector search alone could not see them. That gap was found by checking why a plain question
   returned nothing, not by guessing.
-- **A story question has an order of fallbacks.** It reads the story's own page, then searches the three-day
-  archive, then a free news search, and streams each step to the reader. If nothing answers it, it says so
-  and gives the quota unit back instead of inventing an answer.
+- **Questions have an order of fallbacks, and each step is shown to the reader.** A story question reads
+  the story's own page, then searches the three-day archive, then a free news search (GDELT). A general
+  question searches the archive first and, only when the archive cannot answer, searches the web (Tavily)
+  and reads the pages it finds. If nothing answers, the app says so and gives the quota unit back instead
+  of inventing an answer.
 - **Operated like a service.** Atomic per-user and per-day quotas with refunds on failure, JWT verification,
-  row-level security with a public key that can read only the published summaries, a CORS allow-list, two
-  generation models with a plain-list fallback, request timeouts, retries, per-section failure isolation, and
-  a heartbeat the site shows when updates fall behind.
-- **Evaluated, including the evaluator.** About 280 checks look at properties of an answer rather than its
+  row-level security with a public key that can read only the published summaries, a CORS allow-list, a
+  chain of up to four Gemini models (each with its own free quota) ending in a plain list of titles and
+  links, request timeouts, retries, per-section failure isolation, and a heartbeat the site shows when
+  updates fall behind.
+- **Evaluated, including the evaluator.** The checks look at properties of an answer rather than its
   wording (links exist, numbers are supported, unrelated questions return nothing, latency stays in budget).
   A separate judge model grades relevance, was itself tested on obvious cases, and a self-test proves the
   checks can fail. Changes were kept or reverted by these results; the lessons section lists what they caught.
@@ -40,34 +44,41 @@ about 2,000 new articles a day plus every reader's questions.
 ## Stack
 
 Python jobs (feedparser, httpx) on GitHub Actions; Postgres with pgvector and row-level security on Supabase;
-a TypeScript Edge Function on Deno; Gemini models for generation and embeddings; a static JavaScript front end
+TypeScript Edge Functions on Deno; Gemini models for generation and embeddings; a static JavaScript front end
 with no build step; a local-model command-line agent (v1, `v1-cli` tag) with researcher and writer agents,
 human review and tracing, documented in the second half of this file.
 
 ## Limits, stated plainly
 
 Summaries are machine-written and can be wrong, so each links to its source. Some outlets cannot be read
-for their full text, and the internet-search fallback uses a free service that sometimes returns nothing.
-The free tiers cap volume: not every article is embedded, and a few questions per reader per day are allowed.
+for their full text, and the news search used for story questions is a free service that sometimes returns
+nothing. The free tiers cap volume: not every article is embedded, and a few questions per reader per day
+are allowed.
+
+Questions, headlines and the article text read for an answer are sent to the Gemini API (free tier; Google
+may use that content to improve its products). When the archive cannot answer a general question, the
+question text is also sent to Tavily for a web search, and a story question sends keywords from the story's
+title to GDELT. Nothing the reader opens is sent anywhere; reading history stays in the browser.
 
 ## Web app
 
 Goal: users pick a category (politics, sports, economy, technology, world, AI, pop
-culture, general news) and read hourly-refreshed summaries; they can also ask a chatbot
+culture, general news) and read regularly refreshed summaries; they can also ask a chatbot
 about a specific topic. The summaries are the same for everyone and cost no model call per
 reader, so they are public. The chat is limited: invited users (about ten, by hand) get 10
 questions per day, guests get one trial question per day. Everything uses free tiers only.
 
 ```
-GitHub Actions (hourly)                         Supabase                       Browser
+GitHub Actions (about every 30 min)             Supabase                       Browser
 RSS feeds -> filter -> store -> embed  ->  Postgres + pgvector  <-  Edge Function "ask"
                                            (articles, 3-day window)  question -> embedding
-                                                                     -> vector search
+                                                                     -> vector + keyword search
                                                                      -> one Gemini call
                                                                      -> answer
+                                                        (archive cannot answer -> web search -> read pages)
 ```
 
-- **Ingestion** (`backend/jobs/`): 42 feeds in 8 categories. Junk and duplicates are
+- **Ingestion** (`backend/jobs/`): 38 feeds in 8 categories. Junk and duplicates are
   dropped, one feed's wrong timezone label is corrected, and rows older than three days
   are deleted. Before a feed is fetched, the site's `robots.txt` is read and obeyed (`jobs/robots.py`);
   `jobs/check_publishers.py` also prints the notes publishers leave in `robots.txt` about AI use
@@ -80,18 +91,19 @@ RSS feeds -> filter -> store -> embed  ->  Postgres + pgvector  <-  Edge Functio
   and the headline, one-sentence summary and detailed summary are written from what the article says, so a
   statement is reported as the statement and not as "he made a statement". Every text must pass the number,
   name and padding checks against the article text; a headline that only says something was said is
-  rewritten or kept. The site reads the stored result and never calls a model for a section.
-- **Chat path** (`supabase/functions/ask/`): the question is embedded, the 12 nearest
-  articles are fetched with pgvector, and one model call selects the relevant ones. The
+  rewritten or kept. A section whose candidates have not changed is skipped, and when the model fails the
+  last real summary is kept. The site reads the stored result and never calls a model for a section.
+- **Chat path** (`supabase/functions/ask/`): the question is embedded, the 14 nearest articles are fetched
+  with pgvector and up to 10 more by keyword search, and one model call selects the relevant ones. The
   model only sees numbered candidates and returns `[{n, sentence}]`; links, dates and
   source names are filled in by code, so the model cannot corrupt or invent them. Any
   failure falls back to a plain list of titles and links and gives the user's unit back. Model calls
-  have timeouts and a second model takes over if the first fails. The model also lists the specific
-  things the user asked for and whether it found them; the code turns the missing ones into a fixed
-  sentence ("Haberlerde puan durumu yer almıyor."), so an answer says what the news does not contain.
-  Signed-in users (Supabase Auth JWT, verified in the function against the project's
-  public keys) get 10 questions per day; guests without a token get 1 per day per
-  salted IP hash. Both are also capped as groups. Counters live in the database,
+  have timeouts and the next model in the chain takes over if one fails or is out of quota. The model also
+  lists the specific things the user asked for and whether it found them; the code turns the missing ones
+  into a fixed sentence ("Haberlerde puan durumu yer almıyor."), so an answer says what the news does not
+  contain. A follow-up question carries the previous question with it. Signed-in users (Supabase Auth JWT,
+  verified in the function against the project's public keys) get 10 questions per day; guests without a
+  token get 1 per day per salted IP hash, and all guests together get 30. Counters live in the database,
   reset at Turkish midnight and are incremented atomically before any model call.
 - **Invitation requests** (`supabase/functions/request-invite/`): visitors leave an email
   address and a short note, never a password. The request is validated, rate limited
@@ -99,8 +111,11 @@ RSS feeds -> filter -> store -> embed  ->  Postgres + pgvector  <-  Edge Functio
   a table the owner reads in the dashboard; an invited person chooses their own password.
 - **Database** (`supabase/migrations/`): `articles` with a 768-dimension embedding,
   row level security on and no public policies; only the server side can read or write.
+  Further tables hold the cached section summaries, daily usage counters, invitation requests
+  and the pipeline heartbeat.
 
-What was measured on a 50-article table with `gemini-3.5-flash-lite`:
+An early measurement, on a 50-article table with `gemini-3.5-flash-lite` (not repeated at the current
+table size):
 
 - A question took 1.2 to 2.0 seconds warm and 2.3 seconds on the first call, using
   exactly two model requests (one embedding, one generation). The v1 pipeline took about
@@ -114,7 +129,7 @@ What was measured on a 50-article table with `gemini-3.5-flash-lite`:
 ### Evaluating the web query path
 
 `backend/evals/eval_web.py` checks the stored summaries and the deployed `ask` function
-(about 180 checks, 7 questions, a few minutes). News changes every hour, so the checks look
+(a full run takes a few minutes). News changes every hour, so the checks look
 at properties of an answer instead of exact wording: every link exists in the database, every
 number and name in a sentence is supported by the article it links to, a question about
 nothing returns nothing, and a judge model says whether the items fit the question or the
@@ -123,7 +138,9 @@ and it is calibrated on obvious cases before its verdicts are trusted (`--judge-
 `--self-test` feeds deliberately broken answers to the checks to prove they can fail. A
 third group of checks uses the public key that ships with the website and requires that it
 can read the summaries and nothing else: no articles, no usage counters, no invitation
-requests, no writes, no server functions.
+requests, no writes, no server functions. Unit tests (`test_guards.py`, `test_summarize.py`,
+`test_robots.py`, `test_articletext.py`) cover the sentence checks, the story-building code, the
+robots.txt gate and the article reader without calling any model.
 
 What the evaluations found and what was changed:
 
@@ -145,12 +162,12 @@ What the evaluations found and what was changed:
   "X made a statement after the match", because the teaser said exactly that. Reading the article page
   fixed it for most outlets; for those whose terms forbid it or whose page cannot be read, the story keeps
   the teaser-based text.
-- **The hourly job did not run hourly.** GitHub's scheduler fired twice in ten hours (a 321-minute gap),
-  seen as a site that stopped updating. The job now tries three times an hour and writes a heartbeat
-  that the site shows ("last checked 14 minutes ago", or a warning when it is late) and the evaluations
-  check Still too unreliable (runs every 5 to 7 hours), so the database now starts the workflow itself: a
-  `pg_cron` job calls GitHub's workflow-dispatch API every 20 minutes with a token limited to this one
-  repository and kept in Supabase Vault; GitHub's own schedule stays as a backup.
+- **The scheduled job did not run on schedule.** GitHub's scheduler fired twice in ten hours (a 321-minute
+  gap), seen as a site that stopped updating. The job now writes a heartbeat that the site shows ("last
+  checked 14 minutes ago", or a warning when it is late), and the database starts the workflow itself: a
+  `pg_cron` job calls GitHub's workflow-dispatch API with a token limited to this one repository and kept in
+  Supabase Vault. GitHub's own schedule (two tries an hour) stays as a backup. At a 20-minute interval the
+  free Gemini quota ran out within the day, so the interval is 30 minutes.
 - **Looking at screenshots found bugs the checks could not.** Two colour variables were defined where
   the variables they depend on did not exist yet, so they silently became invalid (pale backgrounds and
   borders vanished); a `hidden` attribute lost to a `display` rule; tabular figures widened commas in
@@ -170,23 +187,21 @@ What the evaluations found and what was changed:
 Free-tier limits that shaped the design (measured, not assumed):
 
 - Every text in a batch embedding call counts as one request: 100 per minute and about
-  1,000 per day per model. The job therefore embeds at most 35 articles per hourly run
-  and at most 850 per rolling 24 hours, tracked in the database. Articles without an
-  embedding still appear in category views but are not searchable in chat.
-- The generation model has about 500 requests per day; summaries and chat share it.
+  1,000 per day per model. The workflow embeds 12 articles per run (35 at most when run by hand)
+  and never more than 850 per rolling 24 hours, tracked in the database. Articles without an
+  embedding still appear in category views and are found by keyword search in chat, but not by
+  vector search.
+- Each generation model has about 500 requests per day; summaries and chat share the first one, and the
+  chat falls back to the next model in the chain when it is out of quota.
 
-The interface is a plain static page (no build step), named Tr News Agent. Its structure and type follow an
-Apple-style design analysis: a parchment page with white cards, one blue for everything clickable, tight
-display type on the system font (San Francisco on Apple devices, self-hosted Inter elsewhere), 17px body text,
-pill-shaped actions, no shadows on interface elements, a frosted top bar. The one deliberate departure is that
-each section keeps a small colour mark of its own (its drawn icon, the bar under the selected tab, the rule
-above the lead story), which is never used for actions. A story is a card with a headline and a one-line
-summary; opening it shows a longer summary, the other outlets reporting the same event, a link to the source
-and a box to ask about that story. It follows the system light or dark setting and works at phone width.
-Fonts and the browser library are served from this site, so visitors' browsers contact no third party.
-The design also follows the contrast, touch-target and reduced-motion rules of Anthropic's `frontend-design`
-guidance and the ui-ux-pro-max checklist. Earlier versions, a coloured newspaper look and then a too colourful
-page, were replaced after review.
+The interface is a static page with no build step, laid out like a newspaper front page: a headline strip,
+a lead story with smaller stories under it, serif headlines (Newsreader) over sans-serif text (Libre
+Franklin), and a floating chat button. Stories can be read as a list or as a swipeable card deck (the deck
+is the default on phones), in a light or dark theme that follows the system until the reader chooses. A
+story opens to a longer summary, the other outlets reporting the same event, a link to the source and a box
+to ask about that story. The chat is a conversation panel, docked on the right of wide screens and a
+pop-up elsewhere. The site has a home-screen icon for iPhone and works at phone width. Fonts and the browser
+library are served from this site, so visitors' browsers contact no third party.
 
 Personalisation stays in the browser: what a reader opens is remembered locally (with a two-week
 half-life), sections are ordered by it once there is enough to go on, and when one sub-topic dominates
@@ -194,20 +209,20 @@ a section ("always football in sports") the site asks whether to give it a headi
 be switched off and wiped in one place, and nothing is sent to the server.
 
 Publisher terms were read where possible. The Guardian (which states that use for AI purposes is
-not permitted), Collider and Screen Rant (automated retrieval prohibited without written permission)
-and NTV (its RSS notice allows only non-commercial personal use and rejects adapting the content)
-were removed from the feeds. TRT Haber's general terms forbid quoting, NPR's feeds are described as
-for personal use; both are marked in `feeds.py` and undecided. Content policy: only titles and the short feed summaries are stored, for three days; no
+not permitted), Collider and Screen Rant (automated retrieval prohibited without written permission),
+NTV (its RSS notice allows only non-commercial personal use and rejects adapting the content), TRT Haber
+(general terms forbid quoting) and NPR (feeds described as for personal use) were removed from the feeds.
+Content policy: only titles and the short feed summaries are stored, for three days; no
 article text or images; every answer links back to the source. Scraped data is not
 committed to this repository. Each feed carries a flag for whether its publisher's terms
 of use have been checked.
 
-Status: database schema, the `ask` function with login and quotas, the invitation request
-form, the hourly ingestion job, the cached category summaries, evaluations of the query path
-and a plain web interface (`web/`) are done. The jobs run hourly on GitHub Actions and the
+Status: database schema, the `ask` function with login, quotas and web-search fallback, the invitation
+request form, the scheduled ingestion job, the cached category summaries, evaluations of the query path
+and the web interface (`web/`) are done. The jobs run about every 30 minutes on GitHub Actions and the
 site is published to GitHub Pages by `.github/workflows/pages.yml` whenever `web/` changes:
 https://emiryucedag.github.io/tr-news_research_rag-agent/ (summaries are public; the full
-chat needs an invited account). Still to do: a nicer interface.
+chat needs an invited account).
 
 ---
 
@@ -417,16 +432,19 @@ news-agent/
 │   │   ├── eval_web.py           # web app: checks on summaries and the ask function
 │   │   ├── test_guards.py        # web app: unit tests for the sentence checks
 │   │   ├── test_summarize.py     # web app: unit tests for turning model picks into stories
-│   │   └── test_robots.py        # web app: unit tests for the robots.txt gate
-│   ├── jobs/                     # web app: hourly ingestion (feeds.py, ingest.py, common.py)
+│   │   ├── test_robots.py        # web app: unit tests for the robots.txt gate
+│   │   └── test_articletext.py   # web app: unit tests for the article reader
+│   ├── jobs/                     # web app: scheduled ingestion and summaries (feeds.py, ingest.py, summarize.py, guards.py, robots.py, articletext.py, common.py)
 │   ├── spike/                    # web app: throwaway scripts from the architecture spike
 │   ├── traces/                   # created at runtime, ignored by git
 │   └── requirements.txt          # v1 dependencies (the jobs have their own list)
 ├── supabase/
-│   ├── migrations/               # database schema
-│   └── functions/ask/            # chat Edge Function
+│   ├── migrations/               # database schema, quotas, cron trigger
+│   └── functions/
+│       ├── ask/                  # chat Edge Function
+│       └── request-invite/       # invitation request Edge Function
 ├── web/                          # static site (Tr News Agent); fonts/ and vendor/ are served from here
-└── .github/workflows/            # hourly jobs and the Pages deployment
+└── .github/workflows/            # ingestion job (ingest.yml) and the Pages deployment (pages.yml)
 ```
 
 Scraped article data (`backend/ingestion/news_data.json`) is created locally by the
